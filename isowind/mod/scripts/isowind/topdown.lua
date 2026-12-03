@@ -1,12 +1,12 @@
--- Isowind top-down mode: an isometric-style camera that follows the player, WASD movement relative to the
--- screen, a mouse cursor the character turns to face, and click-to-interact (Diablo / Project Zomboid style).
+-- Isowind top-down mode: an isometric-style camera with a fixed world-space focus, screen-relative WASD camera panning, a mouse cursor the character turns to face, and click-to-interact (Diablo / Project Zomboid style).
 --
---   WASD            move (W is always "up the screen")
+--   WASD            pan the camera (W is always "up the screen")
 --   mouse           move the cursor; with a weapon or spell ready the character aims at it while their legs run
 --                   the way they move (twin-stick), otherwise they face the way they walk
 --   left click      attack / cast with a weapon or spell ready, otherwise interact with what is under the cursor
 --   right click     power attack with a weapon ready (the weapon's strongest attack type)
---   E (Activate)    interact with what is under the cursor, or else the nearest thing in reach in front
+--   Q / E           orbit the camera around its focus
+--   Shift + E       interact with what is under the cursor, or else the nearest thing in reach in front
 --                   (a locked door or chest with no key: a go at picking it, with a lockpick carried)
 --   Space / Ctrl    jump / sneak; in water, held: swim up / dive (as the Jump and Sneak bindings are)
 --   mouse wheel     zoom, within the view (the D-pad on a controller)
@@ -17,9 +17,8 @@
 -- Or click to move, asked the first time the game is played (and in Options -> Scripts -> Isowind): right click runs to
 -- the spot on the ground, a red X splashing onto it (held, the spot follows the cursor); on a person or a thing walks
 -- right up to it and uses it. It never attacks. Left click does as above; the power attack is then on a controller's
--- left trigger only. Shift held, the character stands still (instead of walking): aiming, attacking, not moving. WASD
--- still moves, and takes over from a click. (clicktomove.lua; the left button can do the moving instead, attacks and
--- all.)
+-- left trigger only. Shift held, the character stands still to aim or attack. The left button can be selected to
+-- move instead (clicktomove.lua).
 --
 -- A bow, crossbow or thrown weapon drawn, or a spell cast at a target ready: a thin line draws out a few metres from the
 -- character the way they aim, a small ring at its end (updateAimLine).
@@ -285,8 +284,13 @@ end
 -- view set by scripts, and would describe last frame's camera anyway).
 local view = { position = v3(0, 0, 0), forward = v3(0, 1, 0), right = v3(1, 0, 0), up = v3(0, 0, 1) }
 
+local cameraFocus
+
 local function focusPoint()
-    return self.position + v3(0, 0, FOCUS_HEIGHT)
+    if not cameraFocus then
+        cameraFocus = self.position + v3(0, 0, FOCUS_HEIGHT)
+    end
+    return cameraFocus
 end
 
 -- Whether the camera at distance d is above the ground (terrain only: houses and trees are cut away instead).
@@ -308,11 +312,21 @@ local function groundSafeDistance(d, margin)
     return near
 end
 
+-- Reach the full isometric pitch a quarter of the way through the top-down zoom range.
+local function pitchAtZoom(zoom)
+    local fraction = (zoom - TOPDOWN_FROM) / (MAX_DISTANCE - TOPDOWN_FROM)
+    return PITCH * (0.35 + 0.65 * util.clamp(4 * fraction, 0, 1))
+end
+
+local cameraPitch = pitchAtZoom(targetDistance)
+
 local function updateCamera(dt)
     if camera.getMode() ~= MODE.Static then
         camera.setMode(MODE.Static, attackHeld())
     end
-    local cp, sp = math.cos(PITCH), math.sin(PITCH)
+    local wantedPitch = pitchAtZoom(targetDistance)
+    cameraPitch = cameraPitch + (wantedPitch - cameraPitch) * (1 - math.exp(-ZOOM_SPEED * dt))
+    local cp, sp = math.cos(cameraPitch), math.sin(cameraPitch)
     local cy, sy = math.cos(viewYaw), math.sin(viewYaw)
     view.forward = v3(sy * cp, cy * cp, -sp)
     view.right = v3(cy, -sy, 0)
@@ -328,7 +342,7 @@ local function updateCamera(dt)
     view.position = focusPoint() - view.forward * distance
     camera.setStaticPosition(view.position)
     camera.setYaw(viewYaw)
-    camera.setPitch(PITCH)
+    camera.setPitch(cameraPitch)
     camera.setFieldOfView(FOV)
 end
 
@@ -389,13 +403,41 @@ end
 -- Turning the view, once camera rotation is on (Options -> Scripts -> Isowind): the middle mouse button held and the
 -- mouse moved, with click to move the left and right arrow keys too, and on a controller the D-pad left and right.
 -- Everything screen-relative (WASD, the sticks, the cursor) goes by viewYaw, and so turns with it.
+local function panCameraWithKeyboard(dt)
+    local keys = input.KEY
+    local w, a = input.isKeyPressed(keys.W), input.isKeyPressed(keys.A)
+    local s, d = input.isKeyPressed(keys.S), input.isKeyPressed(keys.D)
+    if not (w or a or s or d) then return false end
+
+    local up, right = held(w) - held(s), held(d) - held(a)
+    local length = math.sqrt(up * up + right * right)
+    if length > 0 then
+        local cy, sy = math.cos(viewYaw), math.sin(viewYaw)
+        local direction = v3(sy * up + cy * right, cy * up - sy * right, 0) / length
+        cameraFocus = focusPoint() + direction * (distance * dt)
+    end
+    return true
+end
+
 local function updateRotation(dt)
     rotating = false
-    if not isowindControls:get('CameraRotation') then
-        viewYaw = VIEW_YAW
+    if input.isKeyPressed(input.KEY.Home) then cameraFocus = nil end
+    if input.isMouseButtonPressed(2) and input.isShiftPressed() then
+        rotating = true
+        local cy, sy = math.cos(viewYaw), math.sin(viewYaw)
+        local right, forward = v3(cy, -sy, 0), v3(sy, cy, 0)
+        local scale = 2 * distance * math.tan(FOV / 2) / math.max(ui.screenSize().y, 1)
+        cameraFocus = focusPoint() + scale * (-right * input.getMouseMoveX()
+            + forward * (input.getMouseMoveY() / math.sin(cameraPitch)))
         return
     end
-    local turn = 0
+    local keys = input.KEY
+    local turn = (held(input.isKeyPressed(keys.E) and not input.isShiftPressed())
+        - held(input.isKeyPressed(keys.Q))) * ROTATE_KEY_SPEED * dt
+    if not isowindControls:get('CameraRotation') then
+        viewYaw = wrapAngle(viewYaw + turn)
+        return
+    end
     if input.isMouseButtonPressed(2) then
         rotating = true
         turn = turn + input.getMouseMoveX() * ROTATE_MOUSE_SPEED
@@ -1147,8 +1189,10 @@ end
 local function switchView(wanted)
     viewMode = wanted
     if wanted == 'topdown' then
+        cameraFocus = nil
         pendingMode = nil
         distance = targetDistance
+        cameraPitch = pitchAtZoom(targetDistance)
         apply()
     else
         release()
@@ -1198,6 +1242,7 @@ local function onFrame(dt)
     end
 
     updateRotation(dt)
+    local keyboardPanning = panCameraWithKeyboard(dt)
     updateCursor()
     updateCamera(dt)
     if gamepad then updateGamepadPick() else updatePick() end
@@ -1207,7 +1252,8 @@ local function onFrame(dt)
     updateRing()
     updateParty()
     healthbars.update(worldToScreen, hovered) -- (the one the cursor or the right stick is on already has the label)
-    local dx, dy = wantedDirection()
+    local dx, dy = 0, 0
+    if not keyboardPanning then dx, dy = wantedDirection() end
     local aimAt = nil
     -- Click to move: Shift held, the character stands where they are (and aims, with a weapon or spell ready)
     if clickMoveOn() and input.isShiftPressed() then
@@ -1315,10 +1361,11 @@ local function onMouseButtonPress(button)
     activateHovered()
 end
 
--- Activate (E): what is under the cursor, or else the nearest thing in reach. The engine's own activation looks at
+-- Activate (Shift+E with the default binding): what is under the cursor, or else the nearest thing in reach. The engine's own activation looks at
 -- the middle of the screen, which in top-down is never within reach, so it does nothing.
 local function onInputAction(action)
     if not (active and action == input.ACTION.Activate and controlsAllowed()) then return end
+    if input.isKeyPressed(input.KEY.E) and not input.isShiftPressed() then return end
     if gamepad then
         -- X: what the label is on (with a lockpick ready, the lock it shows), or else what is nearest in the right
         -- stick's direction (or ahead); not the hostile creature the aim is locked on
@@ -1389,6 +1436,7 @@ return {
         onInputAction = onInputAction,
         onControllerButtonPress = function() gamepad = true end,
         onTeleported = function()
+            cameraFocus = nil
             camera.instantTransition()
             signRefreshIn = 0 -- the signs found before are in another cell now
             clickToMove.cancel() -- and where the character was going
